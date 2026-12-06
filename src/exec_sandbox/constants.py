@@ -205,17 +205,19 @@ Longer than VM boot retry (2s) to allow transient DNS/routing issues to resolve.
 # ============================================================================
 
 MAX_CODE_SIZE: Final[int] = 1024 * 1024  # 1 MiB
-"""Maximum size of the code of one exec(): the guest counts bytes; the host check
-(Session.exec, guest_agent_protocol) counts characters."""
+"""Maximum size of the code of one exec(), in UTF-8 bytes: Session.exec checks it, then the
+guest again."""
 
 MAX_ENV_VARS: Final[int] = 100
 """Maximum number of environment variables allowed."""
 
 MAX_ENV_VAR_NAME_LENGTH: Final[int] = 256
-"""Maximum length for environment variable names."""
+"""Maximum length for environment variable names, in UTF-8 bytes: ExecuteCodeRequest checks it,
+then the guest again."""
 
 MAX_ENV_VAR_VALUE_LENGTH: Final[int] = 4096
-"""Maximum length for environment variable values."""
+"""Maximum length for environment variable values, in UTF-8 bytes: ExecuteCodeRequest checks it,
+then the guest again."""
 
 # Control characters forbidden in env var names/values (security risk)
 # Allows: tab (0x09), printable ASCII (0x20-0x7E), UTF-8 multibyte (0x80+)
@@ -272,9 +274,8 @@ HOST_WRITE_BATCH_FRAMES: Final[int] = 16
 until sent, with the partly sent frame of the batch before."""
 
 MAX_FILE_PATH_LENGTH: Final[int] = 4096
-"""Maximum relative file path length (POSIX PATH_MAX): the guest counts bytes; the
-host check (guest_agent_protocol, QemuVM._check_path for write, read and list)
-counts characters.
+"""Maximum relative file path length (POSIX PATH_MAX), in UTF-8 bytes: QemuVM._check_path
+checks it for write, read and list, then the guest again.
 
 Individual filename components are limited to 255 bytes (NAME_MAX) by the
 guest agent's validate_file_path(). This constant covers the full relative path.

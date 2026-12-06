@@ -45,11 +45,6 @@ from exec_sandbox.guest_agent_protocol import (
 )
 from exec_sandbox.models import FileInfo, Language
 
-_CODE_LIMIT = 1024 * 1024
-"""Largest code an ExecuteCodeRequest takes: 1 MiB, written out (not the library's constant)."""
-_PATH_LIMIT = 4096
-"""Longest file path a file request takes: Linux PATH_MAX, written out (not the library's constant)."""
-
 _GUEST_LINE: TypeAdapter[StreamingMessage] = TypeAdapter(StreamingMessage)  # type: ignore[type-arg]
 """Parses one line from the guest, as FileOpDispatcher's dispatch loop does (guest_channel.py)."""
 
@@ -234,18 +229,6 @@ class TestExecuteCodeRequest:
         with pytest.raises(ValidationError):
             ExecuteCodeRequest(language=Language.PYTHON, reseed=False, code="x", timeout=301, env_vars={})
 
-    def test_code_max_length(self) -> None:
-        """ExecuteCodeRequest enforces 1 MiB code limit."""
-        # Valid: 1 MiB exactly
-        large_code = "x" * _CODE_LIMIT
-        req = ExecuteCodeRequest(language=Language.PYTHON, reseed=False, code=large_code, timeout=0, env_vars={})
-        assert len(req.code) == _CODE_LIMIT
-
-        # Invalid: > 1 MiB
-        too_large = "x" * (_CODE_LIMIT + 1)
-        with pytest.raises(ValidationError):
-            ExecuteCodeRequest(language=Language.PYTHON, reseed=False, code=too_large, timeout=0, env_vars={})
-
 
 _EXEC: dict[str, Any] = {"language": Language.PYTHON, "code": "x", "reseed": False, "timeout": 0, "env_vars": {}}
 
@@ -322,10 +305,15 @@ class TestEnvVarValidation:
             ({"FOO": "start\roverwrite"}, "Env var 'FOO' value contains forbidden control character: 0x0D"),
             ({"FOO": "ding\x07"}, "Env var 'FOO' value contains forbidden control character: 0x07"),
             ({"FOO": "delete\x7f"}, "Env var 'FOO' value contains forbidden control character: 0x7F"),
-            ({"A" * 257: "value"}, "Invalid env var name length: 257 (must be 1-256)"),
-            ({"": "value"}, "Invalid env var name length: 0 (must be 1-256)"),
-            ({"FOO": "x" * 4097}, "Env var 'FOO' value too large: 4097 characters (max 4096)"),
+            ({"A" * 257: "value"}, "Invalid env var name length: 257 UTF-8 bytes (must be 1-256)"),
+            ({"": "value"}, "Invalid env var name length: 0 UTF-8 bytes (must be 1-256)"),
+            ({"FOO": "x" * 4097}, "Env var 'FOO' value too large: 4097 UTF-8 bytes (max 4096)"),
             ({f"VAR_{i}": "value" for i in range(101)}, "Too many environment variables: 101 (max 100)"),
+            ({"FOO\ud800": "value"}, "Env var name holds a surrogate (U+D800 to U+DFFF): it has no UTF-8 form"),
+            (
+                {"FOO": "val\udcffue"},  # surrogateescape of b"\xff"
+                "Env var 'FOO' value holds a surrogate (U+D800 to U+DFFF): it has no UTF-8 form",
+            ),
         ],
         ids=[
             "nul-in-name",
@@ -339,6 +327,8 @@ class TestEnvVarValidation:
             "empty-name",
             "value-too-large",
             "too-many",
+            "surrogate-in-name",
+            "surrogate-in-value",
         ],
     )
     def test_rejected_env_vars(self, env_vars: dict[str, str], message: str) -> None:
@@ -346,6 +336,34 @@ class TestEnvVarValidation:
         fault (the host maps it to ENV_VAR_INVALID by its field)."""
         with pytest.raises(ValidationError) as exc_info:
             ExecuteCodeRequest(language=Language.PYTHON, reseed=False, code="x", env_vars=env_vars, timeout=0)
+        assert [(e["loc"], e["msg"]) for e in exc_info.value.errors()] == [(("env_vars",), f"Value error, {message}")]
+
+    @pytest.mark.parametrize(
+        ("at_limit", "one_byte_more", "message"),
+        [
+            pytest.param(
+                {"É" * 128: "v"},
+                {"É" * 128 + "X": "v"},
+                "Invalid env var name length: 257 UTF-8 bytes (must be 1-256)",
+                id="name",
+            ),
+            pytest.param(
+                {"FOO": "é" * 2048},
+                {"FOO": "é" * 2048 + "x"},
+                "Env var 'FOO' value too large: 4097 UTF-8 bytes (max 4096)",
+                id="value",
+            ),
+        ],
+    )
+    def test_the_limits_count_utf8_bytes(
+        self, at_limit: dict[str, str], one_byte_more: dict[str, str], message: str
+    ) -> None:
+        """A name of 256 UTF-8 bytes and a value of 4096 (the guest's unit), here in half as
+        many characters, pass; one byte more fails with its size in bytes."""
+        req = ExecuteCodeRequest(language=Language.PYTHON, reseed=False, code="x", env_vars=at_limit, timeout=0)
+        assert req.env_vars == at_limit
+        with pytest.raises(ValidationError) as exc_info:
+            ExecuteCodeRequest(language=Language.PYTHON, reseed=False, code="x", env_vars=one_byte_more, timeout=0)
         assert [(e["loc"], e["msg"]) for e in exc_info.value.errors()] == [(("env_vars",), f"Value error, {message}")]
 
     def test_error_names_the_first_forbidden_character(self) -> None:
@@ -405,55 +423,8 @@ class TestInstallPackagesRequest:
 
 
 class TestFileRequestPaths:
-    """Path limits of WriteFileRequest, ReadFileRequest and ListFilesRequest."""
-
-    def test_write_file_path_max_length(self) -> None:
-        """WriteFileRequest accepts path at max length."""
-        long_path = "a" * _PATH_LIMIT
-        req = WriteFileRequest(op_id="test", path=long_path, make_executable=False, size=None)
-        assert len(req.path) == _PATH_LIMIT
-
-    def test_write_file_path_exceeds_max_length(self) -> None:
-        """WriteFileRequest rejects path exceeding max length."""
-        too_long = "a" * (_PATH_LIMIT + 1)
-        with pytest.raises(ValidationError) as exc_info:
-            WriteFileRequest(op_id="test", path=too_long, make_executable=False, size=None)
-        assert [error["loc"] for error in exc_info.value.errors()] == [("path",)]
-
-    def test_write_file_empty_path_rejected(self) -> None:
-        """WriteFileRequest rejects empty path."""
-        with pytest.raises(ValidationError) as exc_info:
-            WriteFileRequest(op_id="test", path="", make_executable=False, size=None)
-        assert [error["loc"] for error in exc_info.value.errors()] == [("path",)]
-
-    def test_read_file_path_max_length(self) -> None:
-        """ReadFileRequest accepts path at max length."""
-        long_path = "b" * _PATH_LIMIT
-        req = ReadFileRequest(op_id="test", path=long_path)
-        assert len(req.path) == _PATH_LIMIT
-
-    def test_read_file_path_exceeds_max_length(self) -> None:
-        """ReadFileRequest rejects path exceeding max length."""
-        too_long = "b" * (_PATH_LIMIT + 1)
-        with pytest.raises(ValidationError):
-            ReadFileRequest(op_id="test", path=too_long)
-
-    def test_read_file_empty_path_rejected(self) -> None:
-        """ReadFileRequest rejects empty path."""
-        with pytest.raises(ValidationError):
-            ReadFileRequest(op_id="test", path="")
-
-    def test_list_files_path_max_length(self) -> None:
-        """ListFilesRequest accepts path at max length."""
-        long_path = "c" * _PATH_LIMIT
-        req = ListFilesRequest(path=long_path)
-        assert len(req.path) == _PATH_LIMIT
-
-    def test_list_files_path_exceeds_max_length(self) -> None:
-        """ListFilesRequest rejects path exceeding max length."""
-        too_long = "c" * (_PATH_LIMIT + 1)
-        with pytest.raises(ValidationError):
-            ListFilesRequest(path=too_long)
+    """Path fields of WriteFileRequest, ReadFileRequest and ListFilesRequest: QemuVM._check_path
+    checks the path (empty, surrogate, size) before it builds them."""
 
     @pytest.mark.parametrize("model", [WriteFileRequest, ReadFileRequest])
     def test_file_request_requires_op_id(self, model: type[WriteFileRequest | ReadFileRequest]) -> None:
@@ -700,11 +671,8 @@ class TestEnvVarValidationPropertyBased:
 
 
 class TestFilePathValidationPropertyBased:
-    """Property-based tests for file path validation using Hypothesis.
-
-    These tests automatically discover edge cases in path validation
-    across WriteFileRequest, ReadFileRequest, and ListFilesRequest.
-    """
+    """Property-based tests (Hypothesis) of the path fields of WriteFileRequest,
+    ReadFileRequest and ListFilesRequest: the models take a path as it is."""
 
     @given(
         segment=text(
@@ -731,25 +699,6 @@ class TestFilePathValidationPropertyBased:
         assert req_l.path == path
 
     @given(
-        extra=text(
-            alphabet=characters(whitelist_categories=("Ll",)),
-            min_size=1,
-            max_size=50,
-        ),
-    )
-    @settings(max_examples=50)
-    def test_overlong_paths_rejected(self, extra: str) -> None:
-        """Property: Paths exceeding PATH_MAX must be rejected."""
-        # Build a path that is guaranteed to exceed PATH_MAX
-        path = "a" * (_PATH_LIMIT + 1) + extra
-        with pytest.raises(ValidationError):
-            WriteFileRequest(op_id="test", path=path, make_executable=False, size=None)
-        with pytest.raises(ValidationError):
-            ReadFileRequest(op_id="test", path=path)
-        with pytest.raises(ValidationError):
-            ListFilesRequest(path=path)
-
-    @given(
         prefix=text(
             alphabet=characters(whitelist_categories=("Ll",)),
             min_size=1,
@@ -764,8 +713,10 @@ class TestFilePathValidationPropertyBased:
     )
     @settings(max_examples=100, suppress_health_check=[HealthCheck.filter_too_much])
     def test_control_chars_in_path_go_to_the_guest_as_they_are(self, prefix: str, control: str, suffix: str) -> None:
-        """Property: the host does not check control characters in a file path (only its length): the
-        request sends the path as it is, and the guest agent refuses it (guest-agent/src/file_io.rs)."""
+        """Property: the host does not check control characters in a file path
+        (QemuVM._check_path checks only that it is not empty, holds no surrogate and fits in 4096 UTF-8
+        bytes): the request sends the path as it is, and the guest agent refuses it
+        (guest-agent/src/file_io.rs)."""
         path = prefix + control + suffix
         for request in (
             WriteFileRequest(op_id="test", path=path, make_executable=False, size=None),

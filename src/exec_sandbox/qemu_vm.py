@@ -41,6 +41,7 @@ from exec_sandbox.exceptions import (
     TransientError,
 )
 from exec_sandbox.guest_agent_protocol import (
+    NO_UTF8_FORM,
     ExecuteCodeRequest,
     FileChunkResponseMessage,
     FileListMessage,
@@ -54,6 +55,7 @@ from exec_sandbox.guest_agent_protocol import (
     StreamingMessage,
     WriteFileRequest,
     request_line,
+    utf8_size,
 )
 from exec_sandbox.guest_channel import (
     DualPortChannel,
@@ -492,7 +494,7 @@ class QemuVM:
             },
         )
 
-    async def execute(  # noqa: PLR0912, PLR0915
+    async def execute(  # noqa: PLR0915
         self,
         code: str,
         timeout_seconds: int,
@@ -535,11 +537,14 @@ class QemuVM:
             ExecutionResult with stdout, stderr, exit code, and resource usage
 
         Raises:
-            InvalidInputError: CODE_INVALID (code empty, whitespace-only, or
-                with null bytes), ENV_VAR_INVALID (control chars, size limits),
-                OUTPUT_LIMIT (stdout or stderr exceeded guest-enforced size
-                limits); PATH_INVALID, GUEST_IO or ARGUMENT_INVALID when the guest
-                answers with a path, I/O or package error (guest_error_to_exception).
+            InvalidInputError: CODE_INVALID (code empty, only white space, or
+                with null bytes: the guest checks these; Session.exec refuses a
+                surrogate and a size above MAX_CODE_SIZE first),
+                ENV_VAR_INVALID (a refused name, control characters, a surrogate,
+                size limits), OUTPUT_LIMIT (stdout or stderr exceeded
+                guest-enforced size limits); PATH_INVALID, GUEST_IO or
+                ARGUMENT_INVALID when the guest answers with a path, I/O or
+                package error (guest_error_to_exception).
             TransientError: GUEST_UNAVAILABLE on a failure before dispatch
                 (connect failure or timeout, guest readiness gate, a REPL that
                 cannot start (a VM that the guest retired after exit code 137
@@ -598,21 +603,18 @@ class QemuVM:
                 env_vars=env_vars or {},
             )
         except ValidationError as e:
-            # Translate Pydantic structural errors through the same path as
-            # guest-agent errors so all error mapping lives in one place.
-            error_locs = {field for err in e.errors() for field in err.get("loc", ())}
-            if "env_vars" in error_locs:
-                error_type = constants.GuestErrorType.ENV_VAR
-            elif "code" in error_locs:
-                error_type = constants.GuestErrorType.CODE
-            else:
-                error_type = constants.GuestErrorType.REQUEST
-            # Field and reason only, never the values: str(e) holds every env var value
-            # (credentials), and the CLI prints the message. No cause, for the same reason.
-            reasons = "; ".join(
-                f"{'.'.join(map(str, err['loc']))}: {err['msg']}"
-                for err in e.errors(include_url=False, include_input=False, include_context=False)
+            # Translate Pydantic structural errors through the same path as guest-agent errors so
+            # all error mapping lives in one place. The code field has no constraint (Session.exec
+            # checks the code first): an error on a field other than env_vars is the host's own
+            # request error. Field and reason only, never the values: str(e) holds every env var
+            # value (credentials), and the CLI prints the message. No cause, for the same reason.
+            errors = e.errors(include_url=False, include_input=False, include_context=False)
+            error_type = (
+                constants.GuestErrorType.ENV_VAR
+                if any("env_vars" in err["loc"] for err in errors)
+                else constants.GuestErrorType.REQUEST
             )
+            reasons = "; ".join(f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in errors)
             msg = StreamingErrorMessage(message=f"Invalid request: {reasons}", error_type=error_type.value)
             exc = guest_error_to_exception(msg, self.vm_id, operation="execute")
             if isinstance(exc, InvalidInputError):
@@ -900,8 +902,8 @@ class QemuVM:
         """Refuse a path the guest protocol cannot carry, before any request is made.
 
         Raises:
-            InvalidInputError: PATH_INVALID: `path` is empty (unless `may_be_empty`), or
-                longer than MAX_FILE_PATH_LENGTH
+            InvalidInputError: PATH_INVALID: `path` is empty (unless `may_be_empty`), holds a
+                surrogate (no UTF-8 form), or is longer than MAX_FILE_PATH_LENGTH UTF-8 bytes
         """
         if not path and not may_be_empty:
             raise InvalidInputError(
@@ -911,11 +913,20 @@ class QemuVM:
                 hint=None,
                 instance_id=None,
             )
-        if len(path) > constants.MAX_FILE_PATH_LENGTH:
+        path_size = utf8_size(path)
+        if path_size is None:  # no path in the context: a strict UTF-8 log writer fails on it
             raise InvalidInputError(
-                f"{operation} path is {len(path)} chars, exceeds {constants.MAX_FILE_PATH_LENGTH}",
+                f"{operation} path {NO_UTF8_FORM}",
                 code=ErrorCode.PATH_INVALID,
-                context={"vm_id": self.vm_id, "path_length": len(path)},
+                context={"vm_id": self.vm_id},
+                hint=None,
+                instance_id=None,
+            )
+        if path_size > constants.MAX_FILE_PATH_LENGTH:
+            raise InvalidInputError(
+                f"{operation} path is {path_size} UTF-8 bytes, exceeds {constants.MAX_FILE_PATH_LENGTH}",
+                code=ErrorCode.PATH_INVALID,
+                context={"vm_id": self.vm_id, "path_length": path_size},
                 hint=None,
                 instance_id=None,
             )

@@ -27,11 +27,9 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validat
 
 from exec_sandbox.constants import (
     ENV_VAR_FORBIDDEN_CONTROL_CHARS,
-    MAX_CODE_SIZE,
     MAX_ENV_VAR_NAME_LENGTH,
     MAX_ENV_VAR_VALUE_LENGTH,
     MAX_ENV_VARS,
-    MAX_FILE_PATH_LENGTH,
     MAX_FILE_SIZE_BYTES,
 )
 from exec_sandbox.models import Language  # noqa: TC001 - Required at runtime for Pydantic
@@ -51,6 +49,23 @@ def _forbidden_char(text: str) -> int | None:
         return None
     found = _FORBIDDEN_CHAR.search(text)
     return None if found is None else ord(found.group())
+
+
+def utf8_size(text: str) -> int | None:
+    """The size of `text` in UTF-8 bytes, the unit of the guest agent's limits (Rust
+    str::len), or None when `text` holds a surrogate (U+D800 to U+DFFF): it has no UTF-8 form.
+    ASCII text has one byte per character, and str.isascii() reads a flag with no scan, so ASCII
+    text is not encoded."""
+    if text.isascii():
+        return len(text)
+    try:
+        return len(text.encode())
+    except UnicodeEncodeError:
+        return None
+
+
+NO_UTF8_FORM = "holds a surrogate (U+D800 to U+DFFF): it has no UTF-8 form"
+"""Why utf8_size gives None: the end of the refusal message of each of its callers."""
 
 
 # ============================================================================
@@ -116,11 +131,10 @@ class WarmReplRequest(GuestAgentRequest):
 class ExecuteCodeRequest(GuestAgentRequest):
     """Execute code in guest VM.
 
-    Guest agent enforces:
+    Guest agent enforces (sizes in UTF-8 bytes; the host checks them first):
     - Code size limit: 1 MiB
     - Timeout limit: 300s
-    - Env var limits: 100 vars, names of 1-256 bytes, values of at most 4096 bytes (UTF-8;
-      the host check counts characters)
+    - Env var limits: 100 vars, names of 1-256 bytes, values of at most 4096 bytes
     - Blocked env vars: LD_PRELOAD, NODE_OPTIONS, PATH, etc. (security)
 
     Response: OutputChunkMessage messages, then ExecutionCompleteMessage or StreamingErrorMessage.
@@ -128,11 +142,12 @@ class ExecuteCodeRequest(GuestAgentRequest):
 
     action: Literal["exec"] = Field(default="exec")  # type: ignore[assignment]
     language: Language = Field(description="Programming language for execution")
-    code: str = Field(max_length=MAX_CODE_SIZE, description="Code to execute (max 1 MiB)")
+    code: str = Field(description="Code to execute (at most 1 MiB in UTF-8 bytes)")
 
-    # Note: empty-code and null-byte checks live in guest-agent validation.rs.
-    # The host translates the guest's code_error response to InvalidInputError (CODE_INVALID)
-    # via guest_error_to_exception. No Pydantic validator here.
+    # Session.exec refuses a surrogate (CODE_INVALID) and a size above MAX_CODE_SIZE in UTF-8
+    # bytes (CODE_TOO_LARGE) first. The empty-code and null-byte checks live in guest-agent
+    # validation.rs: the host translates the guest's code_error to InvalidInputError
+    # (CODE_INVALID) via guest_error_to_exception.
 
     reseed: bool = Field(
         description="True: the REPL reseeds its random generators from the kernel before it runs the "
@@ -150,6 +165,9 @@ class ExecuteCodeRequest(GuestAgentRequest):
     def validate_env_vars(cls, v: dict[str, str]) -> dict[str, str]:
         """Validate environment variable names and values.
 
+        Sizes count UTF-8 bytes, as the guest does; a surrogate (no UTF-8 form) is refused, as
+        the request could not carry it.
+
         Security: Rejects control characters to prevent terminal escape injection,
         log injection, and protocol manipulation attacks.
         """
@@ -157,14 +175,22 @@ class ExecuteCodeRequest(GuestAgentRequest):
             raise ValueError(f"Too many environment variables: {len(v)} (max {MAX_ENV_VARS})")
 
         for key, value in v.items():
-            # Validate name length
-            if not key or len(key) > MAX_ENV_VAR_NAME_LENGTH:
-                raise ValueError(f"Invalid env var name length: {len(key)} (must be 1-{MAX_ENV_VAR_NAME_LENGTH})")
-
-            # Validate value length
-            if len(value) > MAX_ENV_VAR_VALUE_LENGTH:
+            # Validate name size
+            name_size = utf8_size(key)
+            if name_size is None:
+                raise ValueError(f"Env var name {NO_UTF8_FORM}")
+            if not 1 <= name_size <= MAX_ENV_VAR_NAME_LENGTH:
                 raise ValueError(
-                    f"Env var '{key}' value too large: {len(value)} characters (max {MAX_ENV_VAR_VALUE_LENGTH})"
+                    f"Invalid env var name length: {name_size} UTF-8 bytes (must be 1-{MAX_ENV_VAR_NAME_LENGTH})"
+                )
+
+            # Validate value size
+            value_size = utf8_size(value)
+            if value_size is None:
+                raise ValueError(f"Env var '{key}' value {NO_UTF8_FORM}")
+            if value_size > MAX_ENV_VAR_VALUE_LENGTH:
+                raise ValueError(
+                    f"Env var '{key}' value too large: {value_size} UTF-8 bytes (max {MAX_ENV_VAR_VALUE_LENGTH})"
                 )
 
             # Check for control characters in name, then in value (the first one found)
@@ -244,11 +270,7 @@ class WriteFileRequest(GuestAgentRequest):
 
     action: Literal["write_file"] = Field(default="write_file")  # type: ignore[assignment]
     op_id: str = Field(description="Operation ID (UUID4 hex) for correlating chunks")  # type: ignore[assignment]
-    path: str = Field(
-        min_length=1,
-        max_length=MAX_FILE_PATH_LENGTH,
-        description="Relative path in sandbox (NAME_MAX 255 bytes per component)",
-    )
+    path: str = Field(description="Relative path in sandbox (PATH_MAX 4096 bytes, NAME_MAX 255 bytes per component)")
     make_executable: bool = Field(description="Set executable permission (0o755 vs 0o644)")
     size: int | None = Field(
         ge=0,
@@ -274,11 +296,7 @@ class ReadFileRequest(GuestAgentRequest):
 
     action: Literal["read_file"] = Field(default="read_file")  # type: ignore[assignment]
     op_id: str = Field(description="Operation ID (UUID4 hex) to match response chunks")  # type: ignore[assignment]
-    path: str = Field(
-        min_length=1,
-        max_length=MAX_FILE_PATH_LENGTH,
-        description="Relative path in sandbox (NAME_MAX 255 bytes per component)",
-    )
+    path: str = Field(description="Relative path in sandbox (PATH_MAX 4096 bytes, NAME_MAX 255 bytes per component)")
 
 
 class ListFilesRequest(GuestAgentRequest):
@@ -288,7 +306,7 @@ class ListFilesRequest(GuestAgentRequest):
     """
 
     action: Literal["list_files"] = Field(default="list_files")  # type: ignore[assignment]
-    path: str = Field(max_length=MAX_FILE_PATH_LENGTH, description="Relative path (empty for sandbox root)")
+    path: str = Field(description="Relative path (empty for sandbox root; PATH_MAX 4096 bytes)")
 
 
 # ============================================================================

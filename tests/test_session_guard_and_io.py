@@ -304,19 +304,19 @@ class TestExecTimeoutValidation:
 
 
 class TestExecCodeSizeValidation:
-    """Code size is checked in Session.exec() before anything reaches the guest."""
+    """Session.exec() checks the code before anything reaches the guest: valid text, at most
+    1 MiB in UTF-8 bytes (the guest's unit)."""
 
     async def test_code_exceeds_limit_rejected(self) -> None:
-        """Code one character over 1 MiB: CODE_INVALID with both sizes; the VM is not asked
+        """Code one byte over 1 MiB: CODE_TOO_LARGE with both sizes; the VM is not asked
         and the session stays open."""
         session, mock_vm, _ = _make_session()
         with pytest.raises(
             InvalidInputError,
             check=lambda e: (
-                e.code is ErrorCode.CODE_INVALID
-                and e.context == {"code_size": _CODE_LIMIT + 1, "max_code_size": _CODE_LIMIT}
+                e.code is ErrorCode.CODE_TOO_LARGE and e.context == {"code_size": 1048577, "max_code_size": 1048576}
             ),
-            match=r"^Code too large: 1048577 characters exceeds the 1048576 character limit$",
+            match=r"^Code too large: 1048577 UTF-8 bytes exceeds the 1048576 byte limit$",
         ):
             await session.exec("x" * (_CODE_LIMIT + 1))
         mock_vm.execute.assert_not_called()
@@ -329,6 +329,101 @@ class TestExecCodeSizeValidation:
         result = await session.exec(code)
         assert result.exit_code == 0
         assert mock_vm.execute.call_args.kwargs["code"] == code
+
+    @pytest.mark.parametrize(
+        "at_limit",
+        [
+            pytest.param("é" * (_CODE_LIMIT // 2), id="2-byte"),  # 524288 characters
+            pytest.param("#" + "中" * (_CODE_LIMIT // 3), id="3-byte"),  # 1 + 3 x 349525 bytes
+            pytest.param("😀" * (_CODE_LIMIT // 4), id="4-byte"),  # 262144 characters
+        ],
+    )
+    async def test_the_limit_counts_utf8_bytes(self, at_limit: str) -> None:
+        """Code of exactly 1 MiB in UTF-8 goes to the VM whole; one byte more is CODE_TOO_LARGE,
+        with far fewer characters than the limit."""
+        session, mock_vm, _ = _make_session()
+        await session.exec(at_limit)
+        assert mock_vm.execute.call_args.kwargs["code"] == at_limit
+        with pytest.raises(
+            InvalidInputError,
+            check=lambda e: (
+                e.code is ErrorCode.CODE_TOO_LARGE and e.context == {"code_size": 1048577, "max_code_size": 1048576}
+            ),
+        ):
+            await session.exec(at_limit + "x")
+        assert mock_vm.execute.call_count == 1
+        assert not session.closed
+
+    @pytest.mark.parametrize(
+        ("code", "code_size"),
+        [
+            pytest.param("\u3000" * (_CODE_LIMIT // 2), 1572864, id="blank"),  # IDEOGRAPHIC SPACE: 3 bytes
+            pytest.param("\0" + "é" * (_CODE_LIMIT // 2), 1048577, id="null-byte"),
+        ],
+    )
+    async def test_code_too_large_in_utf8_is_refused_first(self, code: str, code_size: int) -> None:
+        """Code under 1 MiB in characters, above it in UTF-8 bytes: CODE_TOO_LARGE with both
+        sizes, also when it is blank for the guest or holds a null byte (the guest's other
+        rules never name a code too large). The VM is not asked; the session stays open."""
+        session, mock_vm, _ = _make_session()
+        with pytest.raises(
+            InvalidInputError,
+            check=lambda e: (
+                e.code is ErrorCode.CODE_TOO_LARGE and e.context == {"code_size": code_size, "max_code_size": 1048576}
+            ),
+        ):
+            await session.exec(code)
+        mock_vm.execute.assert_not_called()
+        assert not session.closed
+
+    async def test_code_too_large_does_not_wait_for_the_lock(self) -> None:
+        """Session.exec checks the size before it takes the session lock: while another call
+        holds the lock, code too large gets CODE_TOO_LARGE at once, and the other call goes on."""
+        session, mock_vm, _ = _make_session()
+        holding, release = asyncio.Event(), asyncio.Event()
+
+        async def held_list(_path: str = "") -> list[FileInfo]:
+            holding.set()
+            await release.wait()
+            return []
+
+        mock_vm.list_files.side_effect = held_list
+        first = asyncio.create_task(session.list_files())
+        await holding.wait()
+        refused = asyncio.create_task(session.exec("x" * (_CODE_LIMIT + 1)))
+        await asyncio.sleep(0)  # one loop step: a check before the lock ends the call
+        try:
+            assert refused.done()
+            with pytest.raises(InvalidInputError, check=lambda e: e.code is ErrorCode.CODE_TOO_LARGE):
+                await refused
+        finally:
+            release.set()
+            assert await first == []
+            if not refused.done():
+                refused.cancel()
+                await asyncio.gather(refused, return_exceptions=True)
+        mock_vm.execute.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            pytest.param("print(1)  # \ud800", id="under-the-limit"),
+            pytest.param("x" * _CODE_LIMIT + "\udcff", id="above-the-limit"),  # surrogateescape of b"\xff"
+        ],
+    )
+    async def test_code_with_a_surrogate_is_code_invalid(self, code: str) -> None:
+        """Code with a surrogate (U+D800 to U+DFFF) is not valid text: it has no UTF-8 form, so
+        no size either. CODE_INVALID, before the size check; the VM is not asked and the
+        session stays open."""
+        session, mock_vm, _ = _make_session()
+        with pytest.raises(
+            InvalidInputError,
+            check=lambda e: e.code is ErrorCode.CODE_INVALID and e.context == {},
+            match=r"^Code holds a surrogate \(U\+D800 to U\+DFFF\): it has no UTF-8 form$",
+        ):
+            await session.exec(code)
+        mock_vm.execute.assert_not_called()
+        assert not session.closed
 
 
 # ============================================================================
@@ -1366,11 +1461,32 @@ class TestWriteFilePathValidation:
             (lambda vm: vm.read_file("", destination=io.BytesIO()), "read_file path must not be empty"),
             (
                 lambda vm: vm.read_file("x" * 4097, destination=io.BytesIO()),
-                "read_file path is 4097 chars, exceeds 4096",
+                "read_file path is 4097 UTF-8 bytes, exceeds 4096",
             ),
-            (lambda vm: vm.list_files("x" * 4097), "list_files path is 4097 chars, exceeds 4096"),
+            (lambda vm: vm.list_files("x" * 4097), "list_files path is 4097 UTF-8 bytes, exceeds 4096"),
+            (
+                lambda vm: vm.read_file("é" * 2048 + "x", destination=io.BytesIO()),  # 2049 characters
+                "read_file path is 4097 UTF-8 bytes, exceeds 4096",
+            ),
+            (lambda vm: vm.list_files("é" * 2048 + "x"), "list_files path is 4097 UTF-8 bytes, exceeds 4096"),
+            (
+                lambda vm: vm.read_file("out/\udcff.csv", destination=io.BytesIO()),  # surrogateescape of b"\xff"
+                "read_file path holds a surrogate (U+D800 to U+DFFF): it has no UTF-8 form",
+            ),
+            (
+                lambda vm: vm.list_files("\ud800"),
+                "list_files path holds a surrogate (U+D800 to U+DFFF): it has no UTF-8 form",
+            ),
         ],
-        ids=["read-empty", "read-too-long", "list-too-long"],
+        ids=[
+            "read-empty",
+            "read-too-long",
+            "list-too-long",
+            "read-too-long-in-utf8",
+            "list-too-long-in-utf8",
+            "read-surrogate",
+            "list-surrogate",
+        ],
     )
     async def test_read_and_list_check_the_path_first(self, call: Any, message: str) -> None:
         vm, channel, _ = await _file_io_vm("test-vm")
@@ -1391,7 +1507,8 @@ class TestWriteFilePathValidation:
         channel.enqueue_raw.assert_not_awaited()
 
     async def test_path_at_max_length_accepted(self) -> None:
-        """A path of 4096 characters (PATH_MAX) goes to the guest."""
+        """A path of 4096 UTF-8 bytes (PATH_MAX), here 4096 ASCII characters, goes to the
+        guest."""
         path = "x" * 4096
         vm, channel, _ = await _file_io_vm("test-vm", FileWriteAckMessage(op_id="w", path=path, bytes_written=4))
         await vm.write_file(path, io.BytesIO(b"data"), make_executable=False)
@@ -1402,9 +1519,40 @@ class TestWriteFilePathValidation:
         with pytest.raises(
             InvalidInputError,
             check=lambda e: e.code is ErrorCode.PATH_INVALID,
-            match=r"^write_file path is 4097 chars, exceeds 4096$",
+            match=r"^write_file path is 4097 UTF-8 bytes, exceeds 4096$",
         ):
             await vm.write_file("x" * 4097, io.BytesIO(b"data"), make_executable=False)
+        channel.connect.assert_not_awaited()
+        channel.enqueue_raw.assert_not_awaited()
+
+    async def test_the_path_limit_counts_utf8_bytes(self) -> None:
+        """A path of exactly 4096 UTF-8 bytes (2048 characters) goes to the guest; one byte
+        more is PATH_INVALID with its size in bytes, and nothing is sent."""
+        path = "é" * 2048
+        vm, channel, _ = await _file_io_vm("test-vm", FileWriteAckMessage(op_id="w", path=path, bytes_written=4))
+        await vm.write_file(path, io.BytesIO(b"data"), make_executable=False)
+        assert _frames(channel)[0]["path"] == path
+
+        vm, channel, _ = await _file_io_vm("test-vm")
+        with pytest.raises(
+            InvalidInputError,
+            check=lambda e: e.code is ErrorCode.PATH_INVALID and e.context == {"vm_id": "test-vm", "path_length": 4097},
+            match=r"^write_file path is 4097 UTF-8 bytes, exceeds 4096$",
+        ):
+            await vm.write_file(path + "x", io.BytesIO(b"data"), make_executable=False)
+        channel.connect.assert_not_awaited()
+        channel.enqueue_raw.assert_not_awaited()
+
+    async def test_path_with_a_surrogate_rejected(self) -> None:
+        """A path with a surrogate (U+D800 to U+DFFF) has no UTF-8 form: PATH_INVALID, with no
+        path in the context, and nothing is sent."""
+        vm, channel, _ = await _file_io_vm("test-vm")
+        with pytest.raises(
+            InvalidInputError,
+            check=lambda e: e.code is ErrorCode.PATH_INVALID and e.context == {"vm_id": "test-vm"},
+            match=r"^write_file path holds a surrogate \(U\+D800 to U\+DFFF\): it has no UTF-8 form$",
+        ):
+            await vm.write_file("data/\udcff.csv", io.BytesIO(b"data"), make_executable=False)
         channel.connect.assert_not_awaited()
         channel.enqueue_raw.assert_not_awaited()
 

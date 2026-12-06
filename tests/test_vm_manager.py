@@ -5768,6 +5768,8 @@ class TestExecuteEnvVarValidation:
             pytest.param({"K": "\nfoo"}, id="control-at-start"),
             pytest.param({"K": "fo\no"}, id="control-in-middle"),
             pytest.param({"K": "\n\r\x07"}, id="multiple-control-chars"),
+            pytest.param({"K": "v\udcff"}, id="surrogate-in-value"),  # no UTF-8 form: the request cannot carry it
+            pytest.param({"K\ud800": "v"}, id="surrogate-in-name"),
         ],
     )
     async def test_adversarial_values_raise_env_var_validation_error(self, vm, env_vars: dict[str, str]) -> None:

@@ -613,6 +613,21 @@ print(f"SUBPROCESS:{result.stdout.strip()}")
 
 
 # =============================================================================
+# Code size: the host counts UTF-8 bytes, as the guest
+# =============================================================================
+class TestCodeSizeInUtf8:
+    """The guest runs the largest code the host takes: 1 MiB in UTF-8 bytes, the unit of both."""
+
+    async def test_code_of_1_mib_in_utf8_runs(self, scheduler: Scheduler) -> None:
+        """Code of exactly 1 MiB in UTF-8 (a comment of 2-, 3- and 4-byte characters) runs. The
+        host's refusal of one byte more: test_session_guard_and_io TestExecCodeSizeValidation."""
+        code = "print(1)\n#" + "é" * 174_759 + "中" * 116_508 + "😀" * 87_381
+        assert len(code.encode()) == 1048576  # the input: exactly the limit (378658 characters)
+        result = await run_once(scheduler, VmSpec(language=Language.PYTHON), code)
+        assert (result.exit_code, result.stdout) == (0, "1\n"), result.stderr
+
+
+# =============================================================================
 # Error Cases: Code that should fail gracefully
 # =============================================================================
 class TestErrorCases:

@@ -465,7 +465,8 @@ except SandboxError as e:  # The other actions
 | `INSTANCE_CONFLICT` | `OutcomeUnknownError` | Another save was stored first, or the id of a first save is taken. This save was not stored; the session stays open. |
 | `INSTANCE_SAVE_OUTCOME_UNKNOWN` | `OutcomeUnknownError` | The store did not confirm the save, and a read-back could not tell. |
 | `SESSION_CLOSED` | `SessionClosedError` | The session is closed. |
-| `CODE_INVALID` | `InvalidInputError` | The code is empty, only spaces, holds null bytes, or is too large. |
+| `CODE_INVALID` | `InvalidInputError` | The code is empty, only white space, holds null bytes, or is not valid text (it holds a surrogate, U+D800 to U+DFFF). |
+| `CODE_TOO_LARGE` | `InvalidInputError` | The code is valid text above 1 MiB in UTF-8 bytes, also when it is only white space or holds null bytes. `context["code_size"]` and `context["max_code_size"]` give its size and the limit, in UTF-8 bytes. |
 | `ENV_VAR_INVALID` | `InvalidInputError` | An env var name or value breaks a rule. |
 | `OUTPUT_LIMIT` | `InvalidInputError` | stdout or stderr went above the guest limit. |
 | `PATH_INVALID` | `InvalidInputError` | A guest path breaks a rule (empty, too long, outside the sandbox, a folder). |
@@ -848,6 +849,8 @@ Times in ms of the `new()` or `reuse()` call, measured on the host. After a cold
 | `egress_domains` | tuple[str, ...] \| None | The domains the VM may reach with the network on, as its last save resolved them; each reuse applies them (empty: all; None unless `access` is `"full"`) |
 
 ## Limits
+
+Sizes of code, env var names and values, and paths count UTF-8 bytes.
 
 | Resource | Limit |
 |----------|-------|

@@ -57,6 +57,7 @@ from exec_sandbox.exceptions import (
     SessionClosedError,
     no_instance_store,
 )
+from exec_sandbox.guest_agent_protocol import NO_UTF8_FORM, utf8_size
 from exec_sandbox.instance.ids import check_instance_id
 from exec_sandbox.models import ExecutionResult, ExposedPort, FileInfo, InstanceRef, StartupTiming, TimingBreakdown
 from exec_sandbox.qemu_vm import local_path_error
@@ -359,11 +360,11 @@ class Session:
         InvalidInputError.
 
         Args:
-            code: Source code to execute.
+            code: Source code to execute: at most MAX_CODE_SIZE (1 MiB) in UTF-8 bytes.
             timeout_seconds: Execution timeout. Default: scheduler's default_timeout_seconds.
             env_vars: Environment variables for this execution: at most 100; a name of 1 to
-                256 bytes, a value up to 4096 bytes; no control characters except tab. The
-                guest refuses names that change how programs load or start, in any case (for
+                256 bytes, a value up to 4096 bytes (UTF-8); no control characters except tab.
+                The guest refuses names that change how programs load or start, in any case (for
                 example PATH, LD_PRELOAD, LD_LIBRARY_PATH, PYTHONPATH, NODE_OPTIONS, BASH_ENV).
             on_stdout: Callback for stdout chunks (streaming).
             on_stderr: Callback for stderr chunks (streaming).
@@ -385,20 +386,34 @@ class Session:
                 code before you retry.
             SessionClosedError: The session is closed (checked first, whatever the arguments).
             InvalidInputError: The session stays open. ARGUMENT_INVALID (timeout
-                out of range), CODE_INVALID (code empty, only spaces, too large, or
-                with null bytes), ENV_VAR_INVALID (a refused name, control characters,
-                size limits), OUTPUT_LIMIT (stdout or stderr went above the guest
-                limit).
+                out of range), CODE_TOO_LARGE (valid text above MAX_CODE_SIZE in UTF-8
+                bytes, also when it is only white space or holds null bytes; context
+                code_size and max_code_size, in UTF-8 bytes), CODE_INVALID (code empty,
+                only white space, with null bytes, or with a surrogate: U+D800 to U+DFFF),
+                ENV_VAR_INVALID (a refused name, control characters, a surrogate, size
+                limits), OUTPUT_LIMIT (stdout or stderr went above the guest limit).
             InternalError: Protocol failure (the session closes).
         """
         self._check_open()
         if timeout_seconds is not None and (timeout_seconds < 1 or timeout_seconds > MAX_TIMEOUT_SECONDS):
             raise _bad_argument(f"timeout_seconds must be between 1 and {MAX_TIMEOUT_SECONDS}, got {timeout_seconds}")
-        if len(code) > MAX_CODE_SIZE:
+        # A surrogate has no UTF-8 form: such code has no size, and the request cannot carry it.
+        # Then the size, in UTF-8 bytes (the guest's unit): code above the limit gets
+        # CODE_TOO_LARGE here, also when it is only white space or holds null bytes.
+        code_size = utf8_size(code)
+        if code_size is None:
             raise InvalidInputError(
-                f"Code too large: {len(code)} characters exceeds the {MAX_CODE_SIZE} character limit",
+                f"Code {NO_UTF8_FORM}",
                 code=ErrorCode.CODE_INVALID,
-                context={"code_size": len(code), "max_code_size": MAX_CODE_SIZE},
+                context=None,
+                hint=None,
+                instance_id=None,
+            )
+        if code_size > MAX_CODE_SIZE:
+            raise InvalidInputError(
+                f"Code too large: {code_size} UTF-8 bytes exceeds the {MAX_CODE_SIZE} byte limit",
+                code=ErrorCode.CODE_TOO_LARGE,
+                context={"code_size": code_size, "max_code_size": MAX_CODE_SIZE},
                 hint=None,
                 instance_id=None,
             )
