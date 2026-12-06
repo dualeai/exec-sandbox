@@ -395,6 +395,9 @@ class Session:
             InternalError: Protocol failure (the session closes).
         """
         self._check_open()
+        # TODO: A float such as 1.5 passes this range check, then ExecuteCodeRequest.timeout (an int)
+        # refuses it: InternalError GUEST_PROTOCOL, and the session closes. Refuse a non-int here with
+        # ARGUMENT_INVALID, the session open.
         if timeout_seconds is not None and (timeout_seconds < 1 or timeout_seconds > MAX_TIMEOUT_SECONDS):
             raise _bad_argument(f"timeout_seconds must be between 1 and {MAX_TIMEOUT_SECONDS}, got {timeout_seconds}")
         # A surrogate has no UTF-8 form: such code has no size, and the request cannot carry it.

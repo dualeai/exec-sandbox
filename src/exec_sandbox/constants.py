@@ -273,6 +273,9 @@ HOST_WRITE_BATCH_FRAMES: Final[int] = 16
 """Frames the write worker writes before one drain(). They stay in the transport
 until sent, with the partly sent frame of the batch before."""
 
+# TODO: The guest opens "/home/user/" + path, which must fit in PATH_MAX with its NUL: a path of
+# 4085 to 4096 bytes passes this limit and write_file, then read_file (and list_files of a folder
+# that long) fails with GUEST_IO (ENAMETOOLONG). Set one limit that the guest serves.
 MAX_FILE_PATH_LENGTH: Final[int] = 4096
 """Maximum relative file path length (POSIX PATH_MAX), in UTF-8 bytes: QemuVM._check_path
 checks it for write, read and list, then the guest again.

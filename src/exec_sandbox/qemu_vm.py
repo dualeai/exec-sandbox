@@ -990,6 +990,9 @@ class QemuVM:
         )
         # The host's only size check of a caller's stream; a Path gets here only when it grew
         # after Session's fstat check
+        # TODO: One size rule, three codes: the host refuses a file above MAX_FILE_SIZE_BYTES with
+        # ARGUMENT_INVALID (here and in Session for bytes and a Path), the guest with GUEST_IO for a
+        # write and PATH_INVALID for a read.
         if size is not None and size > constants.MAX_FILE_SIZE_BYTES:
             raise InvalidInputError(
                 f"Stream content is {size} bytes, exceeds {constants.MAX_FILE_SIZE_BYTES}",

@@ -904,6 +904,9 @@ class DiskSnapshotManager(BaseCacheManager):
                 the package list: a language without packages, empty, too long, a bad name)
             InternalError: GUEST_PROTOCOL
         """
+        # TODO: More than 50 packages fail this model with a raw ValidationError, which
+        # _create_snapshot turns into InternalError INTERNAL; the guest refuses the same list with
+        # ARGUMENT_INVALID. Check the count before the build, with ARGUMENT_INVALID.
         request = InstallPackagesRequest(
             language=language,
             packages=packages,

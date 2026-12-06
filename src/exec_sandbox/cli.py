@@ -442,6 +442,9 @@ def _resolve_source(src: str, language_override: str | None) -> SourceInput:
         code = src
         label = truncate_source(src)
 
+    # TODO: str.strip() removes Python's white space, which holds U+001C to U+001F; the guest
+    # trims Rust's White_Space set, which does not. So the CLI refuses code (only U+001C, for
+    # example) that the library sends and the guest takes. Test the guest's set here.
     if not code.strip():
         raise click.UsageError(f"No code in source: {label}")
 
