@@ -517,8 +517,6 @@ or less, within the spread of one run:
   CPU=2x MEM=5x:   58.7 VMs/s, admit_p95=3.6s, setup_p95=282ms, exec_p95=132ms, RSS=4.8%
   CPU=2x MEM=1.5x: 58.8 VMs/s, admit_p95=3.6s, setup_p95=269ms, exec_p95=129ms, RSS=5.2%
 
-README "Concurrent throughput" has the whole table.
-
 Not to be confused with DEFAULT_VM_MEMORY_OVERHEAD_MB which is a per-VM additive
 constant for QEMU/gvproxy process memory."""
 
