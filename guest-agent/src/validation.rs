@@ -40,6 +40,9 @@ pub(crate) fn validate_env_vars(env_vars: &HashMap<String, String>) -> Result<()
         )));
     }
 
+    // TODO: The loop runs in HashMap order, which changes from one request to the next (each map
+    // has its own random hash keys): when several variables break a rule, the variable that the
+    // error names can change. Check them in a fixed order, for example sorted by name.
     for (key, value) in env_vars {
         if BLOCKED_ENV_VARS.contains(&key.to_ascii_uppercase().as_str()) {
             return Err(CmdError::env_var(format!(

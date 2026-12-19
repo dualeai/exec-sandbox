@@ -205,17 +205,19 @@ Longer than VM boot retry (2s) to allow transient DNS/routing issues to resolve.
 # ============================================================================
 
 MAX_CODE_SIZE: Final[int] = 1024 * 1024  # 1 MiB
-"""Maximum size of the code of one exec(): the guest counts bytes; the host check
-(Session.exec, guest_agent_protocol) counts characters."""
+"""Maximum size of the code of one exec(), in UTF-8 bytes: Session.exec checks it, then the
+guest again."""
 
 MAX_ENV_VARS: Final[int] = 100
 """Maximum number of environment variables allowed."""
 
 MAX_ENV_VAR_NAME_LENGTH: Final[int] = 256
-"""Maximum length for environment variable names."""
+"""Maximum length for environment variable names, in UTF-8 bytes: ExecuteCodeRequest checks it,
+then the guest again."""
 
 MAX_ENV_VAR_VALUE_LENGTH: Final[int] = 4096
-"""Maximum length for environment variable values."""
+"""Maximum length for environment variable values, in UTF-8 bytes: ExecuteCodeRequest checks it,
+then the guest again."""
 
 # Control characters forbidden in env var names/values (security risk)
 # Allows: tab (0x09), printable ASCII (0x20-0x7E), UTF-8 multibyte (0x80+)
@@ -271,10 +273,12 @@ HOST_WRITE_BATCH_FRAMES: Final[int] = 16
 """Frames the write worker writes before one drain(). They stay in the transport
 until sent, with the partly sent frame of the batch before."""
 
+# TODO: The guest opens "/home/user/" + path, which must fit in PATH_MAX with its NUL: a path of
+# 4085 to 4096 bytes passes this limit and write_file, then read_file (and list_files of a folder
+# that long) fails with GUEST_IO (ENAMETOOLONG). Set one limit that the guest serves.
 MAX_FILE_PATH_LENGTH: Final[int] = 4096
-"""Maximum relative file path length (POSIX PATH_MAX): the guest counts bytes; the
-host check (guest_agent_protocol, QemuVM._check_path for write, read and list)
-counts characters.
+"""Maximum relative file path length (POSIX PATH_MAX), in UTF-8 bytes: QemuVM._check_path
+checks it for write, read and list, then the guest again.
 
 Individual filename components are limited to 255 bytes (NAME_MAX) by the
 guest agent's validate_file_path(). This constant covers the full relative path.
@@ -512,8 +516,6 @@ or less, within the spread of one run:
 
   CPU=2x MEM=5x:   58.7 VMs/s, admit_p95=3.6s, setup_p95=282ms, exec_p95=132ms, RSS=4.8%
   CPU=2x MEM=1.5x: 58.8 VMs/s, admit_p95=3.6s, setup_p95=269ms, exec_p95=129ms, RSS=5.2%
-
-README "Concurrent throughput" has the whole table.
 
 Not to be confused with DEFAULT_VM_MEMORY_OVERHEAD_MB which is a per-VM additive
 constant for QEMU/gvproxy process memory."""

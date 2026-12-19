@@ -136,7 +136,12 @@ class ErrorCode(StrEnum):
 
     # InvalidInputError (FIX_INPUT)
     CODE_INVALID = "CODE_INVALID"
-    """The code is empty, only spaces, holds null bytes, or is too large."""
+    """The code is empty, only white space, holds null bytes, or is not valid text (it holds a
+    surrogate, U+D800 to U+DFFF)."""
+    CODE_TOO_LARGE = "CODE_TOO_LARGE"
+    """The code is valid text above MAX_CODE_SIZE (1 MiB) in UTF-8 bytes, also when it is only
+    white space or holds null bytes. context["code_size"] and context["max_code_size"] give its
+    size and the limit, in UTF-8 bytes."""
     ENV_VAR_INVALID = "ENV_VAR_INVALID"
     """An env var name or value breaks a rule."""
     OUTPUT_LIMIT = "OUTPUT_LIMIT"
@@ -332,6 +337,7 @@ class InvalidInputError(SandboxError):
     codes = frozenset(
         {
             ErrorCode.CODE_INVALID,
+            ErrorCode.CODE_TOO_LARGE,
             ErrorCode.ENV_VAR_INVALID,
             ErrorCode.OUTPUT_LIMIT,
             ErrorCode.PATH_INVALID,

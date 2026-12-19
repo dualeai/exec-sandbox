@@ -135,6 +135,7 @@ impl WriteEnd {
 /// The check is lexical: it does not resolve symlinks (`open_beneath` resolves
 /// them and checks where they lead).
 pub(crate) fn validate_file_path(relative_path: &str) -> Result<std::path::PathBuf, String> {
+    // TODO: relative_path.len() counts bytes, but the message says "chars". Say "bytes".
     if relative_path.len() > MAX_FILE_PATH_LENGTH {
         return Err(format!(
             "Path too long: {} chars (max {})",

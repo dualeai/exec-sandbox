@@ -53,6 +53,19 @@ class TestEnvVarSecurityIntegration:
         assert result.exit_code == 0
         assert result.stdout == "Hello 世界\n"
 
+    async def test_utf8_limits_reach_the_code(self, scheduler: Scheduler) -> None:
+        """A name of 256 UTF-8 bytes and a value of 4096 (the host's limits), in half as many
+        characters: the guest takes them too, and the code reads them whole. The host's byte
+        count: test_guest_agent_protocol TestEnvVarValidation.test_the_limits_count_utf8_bytes."""
+        name, value = "É" * 128, "é" * 2048
+        result = await run_once(
+            scheduler,
+            VmSpec(language=Language.PYTHON),
+            f"import os; value = os.environ[{name!r}]; print(len(value), len(value.encode()), value == {value!r})",
+            env_vars={name: value},
+        )
+        assert (result.exit_code, result.stdout) == (0, "2048 4096 True\n"), result.stderr
+
     # =========================================================================
     # Blocked Environment Variables (Security Blocklist)
     # =========================================================================

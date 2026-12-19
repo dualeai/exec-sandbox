@@ -102,6 +102,7 @@ class TestCodes:
             ErrorCode.INSTANCE_SAVE_OUTCOME_UNKNOWN: OutcomeUnknownError,
             ErrorCode.SESSION_CLOSED: SessionClosedError,
             ErrorCode.CODE_INVALID: InvalidInputError,
+            ErrorCode.CODE_TOO_LARGE: InvalidInputError,
             ErrorCode.ENV_VAR_INVALID: InvalidInputError,
             ErrorCode.OUTPUT_LIMIT: InvalidInputError,
             ErrorCode.PATH_INVALID: InvalidInputError,
