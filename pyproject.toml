@@ -53,14 +53,17 @@ sbx = "exec_sandbox._imports:cli_main"
 exec-sandbox = "exec_sandbox._imports:cli_main"
 
 [project.optional-dependencies]
+# cryptography (cli and s3, keep both equal): only the majors we tested, 48 to 51; CI tests
+# the locked one. `uv lock --upgrade` never crosses the cap. For a new major: raise the cap
+# in both extras, run `uv lock --upgrade-package cryptography`, then `make test`.
 cli = [
     "click~=8.0",  # CLI framework
-    "cryptography~=50.0",  # Saved instances: AES-GCM records, AES-KW key wrap
+    "cryptography>=48,<52",  # Saved instances: AES-GCM records, AES-KW key wrap
     "keyring~=25.7",  # The local instance store's key in the OS keychain
 ]
 s3 = [
     "aioboto3~=13.0",
-    "cryptography~=50.0",  # Saved instances: AES-GCM records, AES-KW key wrap
+    "cryptography>=48,<52",  # Saved instances: AES-GCM records, AES-KW key wrap
 ]
 dev = [
     "aioresponses~=0.7",  # For mocking aiohttp requests in tests
